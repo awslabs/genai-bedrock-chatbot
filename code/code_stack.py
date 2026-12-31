@@ -1,5 +1,6 @@
 import os
 import os.path as path
+import re
 from aws_cdk import (
     Duration,
     Stack,
@@ -11,18 +12,49 @@ from aws_cdk import (
     aws_kms as kms,
     aws_iam as iam,
     aws_s3 as s3,
-    aws_kendra as kendra,
+    aws_bedrock as bedrock,
     aws_glue as glue,
     aws_lambda as lambda_,
+    aws_logs as logs,
     aws_s3_deployment as s3deploy,
     aws_ecs_patterns as ecs_patterns,
+    aws_elasticloadbalancingv2 as elbv2,
 )
 from constructs import Construct
 from aws_cdk.aws_ecr_assets import Platform
 from cdk_nag import NagSuppressions
 
 SAGEMAKER_PRICING_DESTINATION_PREFIX = "source_data"
+ATHENA_RESULTS_PREFIX = "athena-results"
 ASSETS_FOLDER_NAME = "assets"
+
+DOCUMENTATION_URL = "https://docs.aws.amazon.com/sagemaker/latest/dg"
+# The site's robots.txt sets a crawl delay of 5 seconds, so indexing the whole
+# guide (about 2,500 pages) takes over 3 hours. An empty string matches all pages.
+DOCUMENTATION_TOPICS = [
+    "whatis",
+    "how-it-works",
+    "train-model",
+    "distributed-training",
+    "model-managed-spot",
+    "deploy-model",
+    "realtime-endpoints",
+    "serverless-endpoints",
+    "async-inference",
+    "batch-transform",
+    "multi-model",
+    "inference-pipeline",
+    "inference-recommender",
+    "endpoint-auto-scaling",
+    "model-monitor",
+]
+
+# Keep in sync with the models used by code/lambda-container.
+GLOBAL_INFERENCE_PROFILE_IDS = [
+    "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+    "global.anthropic.claude-sonnet-5",
+]
+EMBEDDING_MODEL_ID = "cohere.embed-v4:0"
 
 
 class CodeStack(Stack):
@@ -31,19 +63,22 @@ class CodeStack(Stack):
 
         logging_context = dict(self.node.try_get_context("logging"))
         kms_key = self.create_kms_key()
-        kendra_bucket, sagemaker_bucket = self.create_data_source_bucket(kms_key)
-        kendra_index = self.create_kendra_index(kendra_bucket, kms_key)
-        self.upload_files_to_s3(kendra_bucket, sagemaker_bucket, kms_key)
+        access_log_bucket = self.create_access_log_bucket()
+        sagemaker_bucket = self.create_pricing_bucket(kms_key, access_log_bucket)
+        knowledge_base = self.create_knowledge_base(kms_key)
+        self.upload_files_to_s3(sagemaker_bucket)
         glue_database, _ = self.create_glue_database(sagemaker_bucket, kms_key)
         lambda_function = self.create_lambda_function(
-            kendra_index,
-            kendra_bucket,
+            knowledge_base,
             sagemaker_bucket,
             kms_key,
             glue_database,
             logging_context,
         )
-        self.create_streamlit_app(lambda_function, logging_context)
+        self.create_streamlit_app(
+            lambda_function, logging_context, kms_key, access_log_bucket
+        )
+        self.suppress_reviewed_iam_findings()
 
     def create_kms_key(self):
         # Creating new KMS key and configure it for S3 object encryption
@@ -56,57 +91,43 @@ class CodeStack(Stack):
             removal_policy=RemovalPolicy.DESTROY,
         )
         kms_key.grant_encrypt_decrypt(
-            iam.AnyPrincipal().with_conditions(
-                {
-                    "StringEquals": {
-                        "kms:CallerAccount": f"{Aws.ACCOUNT_ID}",
-                        "kms:ViaService": f"s3.{Aws.REGION}.amazonaws.com",
-                    },
-                }
-            )
-        )
-        kms_key.grant_encrypt_decrypt(
-            iam.AnyPrincipal().with_conditions(
-                {
-                    "StringEquals": {
-                        "kms:CallerAccount": f"{Aws.ACCOUNT_ID}",
-                        "kms:ViaService": f"kendra.{Aws.REGION}.amazonaws.com",
-                    },
-                }
-            )
-        )
-        kms_key.grant_encrypt_decrypt(iam.ServicePrincipal("kendra.amazonaws.com"))
-        kms_key.grant_encrypt_decrypt(
             iam.ServicePrincipal(f"logs.{Aws.REGION}.amazonaws.com")
         )
 
         return kms_key
 
-    def create_data_source_bucket(self, kms_key):
-        # creating kendra source bucket
-        kendra_bucket = s3.Bucket(
+    def create_access_log_bucket(self) -> s3.Bucket:
+        # Load balancers can deliver access logs only to buckets that use SSE-S3.
+        bucket = s3.Bucket(
             self,
-            "SourceBucket",
-            bucket_name=f"{Aws.STACK_NAME}-kendra-data-source-{Aws.ACCOUNT_ID}",
-            versioned=True,
+            "AccessLogBucket",
             removal_policy=RemovalPolicy.DESTROY,
-            encryption=s3.BucketEncryption.KMS,
-            encryption_key=kms_key,
+            encryption=s3.BucketEncryption.S3_MANAGED,
             block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
             enforce_ssl=True,
+            versioned=True,
+            lifecycle_rules=[
+                s3.LifecycleRule(
+                    expiration=Duration.days(90),
+                    noncurrent_version_expiration=Duration.days(1),
+                )
+            ],
         )
         NagSuppressions.add_resource_suppressions(
-            kendra_bucket,
+            bucket,
             suppressions=[
                 {
                     "id": "AwsSolutions-S1",
-                    "reason": "Demo app hence server access logs not enabled",
+                    "reason": "This bucket is the destination for access logs",
                 }
             ],
         )
-        CfnOutput(self, "KendraSourceBucket", value=kendra_bucket.bucket_name)
+        CfnOutput(self, "AccessLogsBucket", value=bucket.bucket_name)
+        return bucket
 
-        # creating kendra source bucket
+    def create_pricing_bucket(
+        self, kms_key: kms.Key, access_log_bucket: s3.Bucket
+    ) -> s3.Bucket:
         sagemaker_bucket = s3.Bucket(
             self,
             "SagemakerPricingBucket",
@@ -117,131 +138,79 @@ class CodeStack(Stack):
             encryption_key=kms_key,
             block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
             enforce_ssl=True,
-        )
-        NagSuppressions.add_resource_suppressions(
-            sagemaker_bucket,
-            suppressions=[
-                {
-                    "id": "AwsSolutions-S1",
-                    "reason": "Demo app hence server access logs not enabled",
-                }
-            ],
+            server_access_logs_bucket=access_log_bucket,
+            server_access_logs_prefix="s3/",
         )
         CfnOutput(self, "PricingBucket", value=sagemaker_bucket.bucket_name)
-        return kendra_bucket, sagemaker_bucket
+        return sagemaker_bucket
 
-    def create_kendra_index(self, bucket, kms_key):
-        # Create IAM role for Kendra index
-        kendra_index_role = iam.Role(
+    def create_knowledge_base(self, kms_key: kms.Key) -> bedrock.CfnKnowledgeBase:
+        knowledge_base_role = iam.Role(
             self,
-            "KendraIndexRole",
-            assumed_by=iam.ServicePrincipal("kendra.amazonaws.com"),
-        )
-        # Add Cloudwatch policy to Kendra index role for logs access
-        kendra_index_role.add_to_policy(
-            iam.PolicyStatement(
-                effect=iam.Effect.ALLOW,
-                resources=[
-                    f"arn:aws:logs:{Aws.REGION}:{Aws.ACCOUNT_ID}:log-group:/aws/kendra/*"
-                ],
-                actions=["logs:CreateLogGroup"],
-            )
-        )
-        kendra_index_role.add_to_policy(
-            iam.PolicyStatement(
-                effect=iam.Effect.ALLOW,
-                resources=["*"],
-                actions=["cloudwatch:PutMetricData"],
-                conditions={"StringEquals": {"cloudwatch:namespace": "AWS/Kendra"}},
-            )
-        )
-        kendra_index_role.add_to_policy(
-            iam.PolicyStatement(
-                effect=iam.Effect.ALLOW,
-                resources=[
-                    f"arn:aws:logs:{Aws.REGION}:{Aws.ACCOUNT_ID}:log-group:/aws/kendra/*:log-stream:*"
-                ],
-                actions=[
-                    "logs:DescribeLogStreams",
-                    "logs:CreateLogStream",
-                    "logs:PutLogEvents",
-                ],
-            )
-        )
-
-        # creating Kendra index
-        index = kendra.CfnIndex(
-            self,
-            "KendraIndex",
-            name=f"{Aws.STACK_NAME}-chat-index",
-            role_arn=kendra_index_role.role_arn,
-            edition="DEVELOPER_EDITION",
-            description="Kendra index for GenAI Chat Assistant",
-            user_context_policy="ATTRIBUTE_FILTER",
-            server_side_encryption_configuration=kendra.CfnIndex.ServerSideEncryptionConfigurationProperty(
-                kms_key_id=kms_key.key_id
+            "KnowledgeBaseRole",
+            assumed_by=iam.ServicePrincipal(
+                "bedrock.amazonaws.com",
+                conditions={
+                    "StringEquals": {"aws:SourceAccount": Aws.ACCOUNT_ID},
+                    "ArnLike": {
+                        "aws:SourceArn": f"arn:{Aws.PARTITION}:bedrock:{Aws.REGION}:{Aws.ACCOUNT_ID}:knowledge-base/*"
+                    },
+                },
             ),
         )
-
-        index_data_source = self.create_kendra_index_source(index, bucket, kms_key)
-        CfnOutput(self, "KendraIndexId", value=index.ref)
-        CfnOutput(self, "KendraIndexDataSourceName", value=index_data_source.name)
-        return index
-
-    def create_kendra_index_source(self, kendra_index, bucket, kms_key):
-        # Create IAM role for Kendra index
-        data_source_role = iam.Role(
+        knowledge_base = bedrock.CfnKnowledgeBase(
             self,
-            "KendraDataSourceRole",
-            assumed_by=iam.ServicePrincipal("kendra.amazonaws.com"),
-        )
-
-        bucket.grant_read(data_source_role)
-        kms_key.grant_encrypt_decrypt(data_source_role)
-        data_source_role.add_to_policy(
-            iam.PolicyStatement.from_json(
-                {
-                    "Effect": "Allow",
-                    "Action": ["kendra:BatchPutDocument", "kendra:BatchDeleteDocument"],
-                    "Resource": [kendra_index.attr_arn],
-                }
-            )
-        )
-
-        # creating Kendra index data source
-        index_data_source = kendra.CfnDataSource(
-            self,
-            "KendraIndexDataSource",
-            name=f"{Aws.STACK_NAME}-chat-index",
-            index_id=kendra_index.ref,
-            type="S3",
-            data_source_configuration=kendra.CfnDataSource.DataSourceConfigurationProperty(
-                s3_configuration=kendra.CfnDataSource.S3DataSourceConfigurationProperty(
-                    bucket_name=bucket.bucket_name,
-                )
+            "KnowledgeBase",
+            name=f"{Aws.STACK_NAME}-docs",
+            description="Amazon SageMaker AI Developer Guide",
+            role_arn=knowledge_base_role.role_arn,
+            knowledge_base_configuration=bedrock.CfnKnowledgeBase.KnowledgeBaseConfigurationProperty(
+                type="MANAGED",
+                managed_knowledge_base_configuration=bedrock.CfnKnowledgeBase.ManagedKnowledgeBaseConfigurationProperty(
+                    embedding_model_type="MANAGED",
+                    server_side_encryption_configuration=bedrock.CfnKnowledgeBase.ManagedKnowledgeBaseServerSideEncryptionConfigurationProperty(
+                        kms_key_arn=kms_key.key_arn
+                    ),
+                ),
             ),
-            role_arn=data_source_role.role_arn,
         )
-        return index_data_source
+        data_source = bedrock.CfnDataSource(
+            self,
+            "DocumentationDataSource",
+            name=f"{Aws.STACK_NAME}-sagemaker-docs",
+            knowledge_base_id=knowledge_base.attr_knowledge_base_id,
+            data_source_configuration=bedrock.CfnDataSource.DataSourceConfigurationProperty(
+                type="MANAGED_KNOWLEDGE_BASE_CONNECTOR",
+                managed_knowledge_base_connector_configuration=bedrock.CfnDataSource.ManagedKnowledgeBaseConnectorConfigurationProperty(
+                    connector_parameters={
+                        "type": "WEB",
+                        "version": "1",
+                        "connectionConfiguration": {
+                            "siteMapUrls": [f"{DOCUMENTATION_URL}/sitemap.xml"],
+                            "authType": "NO_AUTH",
+                        },
+                        "crawlConfiguration": {
+                            "crawlDepth": 0,
+                            "maxCrawledUrlsPerMinute": 12,
+                        },
+                        "filterConfiguration": {
+                            "inclusionPatterns": [
+                                f"{re.escape(DOCUMENTATION_URL)}/{topic}.*"
+                                for topic in DOCUMENTATION_TOPICS
+                            ]
+                        },
+                    }
+                ),
+            ),
+        )
+        CfnOutput(
+            self, "KnowledgeBaseId", value=knowledge_base.attr_knowledge_base_id
+        )
+        CfnOutput(self, "DataSourceId", value=data_source.attr_data_source_id)
+        return knowledge_base
 
-    def upload_files_to_s3(self, kendra_bucket, sagemaker_bucket, kms_key):
+    def upload_files_to_s3(self, sagemaker_bucket):
         # Uploading files to S3 bucket
-        s3deploy.BucketDeployment(
-            self,
-            "KendraDocumentDeployment",
-            sources=[
-                s3deploy.Source.asset(
-                    path.join(
-                        os.getcwd(), ASSETS_FOLDER_NAME, "kendra_documents/sm_dg.zip"
-                    )
-                )
-            ],
-            destination_bucket=kendra_bucket,
-            retain_on_delete=False,
-            prune=False,
-            memory_limit=512,
-        )
-
         s3deploy.BucketDeployment(
             self,
             "SagemakerPricingDeployment",
@@ -275,7 +244,9 @@ class CodeStack(Stack):
         glue_role.add_to_policy(
             iam.PolicyStatement(
                 effect=iam.Effect.ALLOW,
-                resources=["*"],
+                resources=[
+                    f"arn:{Aws.PARTITION}:logs:{Aws.REGION}:{Aws.ACCOUNT_ID}:log-group:/aws-glue/*"
+                ],
                 actions=["logs:AssociateKmsKey"],
             )
         )
@@ -301,6 +272,10 @@ class CodeStack(Stack):
                         kms_key_arn=kms_key.key_arn, s3_encryption_mode="SSE-KMS"
                     )
                 ],
+                job_bookmarks_encryption=glue.CfnSecurityConfiguration.JobBookmarksEncryptionProperty(
+                    job_bookmarks_encryption_mode="CSE-KMS",
+                    kms_key_arn=kms_key.key_arn,
+                ),
             ),
             name=f"{Aws.STACK_NAME}-security-config",
         )
@@ -344,8 +319,7 @@ class CodeStack(Stack):
 
     def create_lambda_function(
         self,
-        kendra_index,
-        kendra_bucket,
+        knowledge_base,
         sagemaker_bucket,
         kms_key,
         glue_database,
@@ -366,20 +340,10 @@ class CodeStack(Stack):
                 iam.ManagedPolicy.from_aws_managed_policy_name(
                     "service-role/AWSLambdaBasicExecutionRole"
                 ),
-                # Add a managed policy for Amazon Kendra
-                iam.ManagedPolicy.from_aws_managed_policy_name(
-                    "AmazonKendraReadOnlyAccess"
-                ),
-                # Add a managed policy for Amazon Athena AmazonBedrockFullAccess
-                iam.ManagedPolicy.from_aws_managed_policy_name(
-                    "AmazonAthenaFullAccess"
-                ),
-                # Add a managed policy for AmazonBedrockFullAccess
-                iam.ManagedPolicy.from_aws_managed_policy_name(
-                    "AmazonBedrockFullAccess"
-                ),
             ],
         )
+        self.grant_athena_read_only(lambda_role, glue_database)
+        self.grant_bedrock_invoke(lambda_role)
 
         lambda_function = lambda_.Function(
             self,
@@ -391,41 +355,147 @@ class CodeStack(Stack):
             runtime=lambda_.Runtime.FROM_IMAGE,
             code=ecr_image,
             environment={
-                "KENDRA_INDEX_ID": kendra_index.ref,
-                "DATA_SOURCE_BUCKET_NAME": kendra_bucket.bucket_name,
+                "KNOWLEDGE_BASE_ID": knowledge_base.attr_knowledge_base_id,
                 "PRICING_DATA_SOURCE_BUCKET_NAME": sagemaker_bucket.bucket_name,
                 "SAGEMAKER_PRICING_DATABASE": glue_database.ref,
                 "LOG_LEVEL": logging_context["lambda_log_level"],
             },
             environment_encryption=kms_key,
             role=lambda_role,
+            log_group=self.create_log_group("LambdaLogGroup", kms_key),
             timeout=Duration.minutes(15),
             memory_size=2048,
         )
 
-        sagemaker_bucket.grant_read_write(lambda_role)
-        kendra_bucket.grant_read_write(lambda_role)
+        sagemaker_bucket.grant_read(
+            lambda_role, f"{SAGEMAKER_PRICING_DESTINATION_PREFIX}/*"
+        )
+        sagemaker_bucket.grant_read(lambda_role, f"{ATHENA_RESULTS_PREFIX}/*")
+        sagemaker_bucket.grant_put(lambda_role, f"{ATHENA_RESULTS_PREFIX}/*")
         lambda_role.add_to_policy(
             iam.PolicyStatement(
                 effect=iam.Effect.ALLOW,
-                resources=[kendra_index.attr_arn],
-                actions=["kendra:Retrieve"],
+                resources=[knowledge_base.attr_knowledge_base_arn],
+                actions=["bedrock:Retrieve"],
             )
         )
 
         CfnOutput(self, "LambdaName", value=lambda_function.function_name)
         return lambda_function
 
-    def create_streamlit_app(self, lambda_function, logging_context):
+    def grant_athena_read_only(
+        self, role: iam.Role, glue_database: glue.CfnDatabase
+    ) -> None:
+        # The SQL is written by a model from user input, so the role must not be
+        # able to change the Glue Data Catalog whatever statement is generated.
+        athena_arn = f"arn:{Aws.PARTITION}:athena:{Aws.REGION}:{Aws.ACCOUNT_ID}"
+        glue_arn = f"arn:{Aws.PARTITION}:glue:{Aws.REGION}:{Aws.ACCOUNT_ID}"
+        role.add_to_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "athena:StartQueryExecution",
+                    "athena:StopQueryExecution",
+                    "athena:GetQueryExecution",
+                    "athena:GetQueryResults",
+                    "athena:GetWorkGroup",
+                ],
+                resources=[f"{athena_arn}:workgroup/primary"],
+            )
+        )
+        role.add_to_policy(
+            iam.PolicyStatement(
+                actions=["athena:GetTableMetadata", "athena:ListTableMetadata"],
+                # IAM compares this ARN case-sensitively, and PyAthena sends the
+                # catalog name in lowercase.
+                resources=[f"{athena_arn}:datacatalog/awsdatacatalog"],
+            )
+        )
+        role.add_to_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "glue:GetDatabase",
+                    "glue:GetTable",
+                    "glue:GetTables",
+                    "glue:GetPartition",
+                    "glue:GetPartitions",
+                ],
+                resources=[
+                    f"{glue_arn}:catalog",
+                    f"{glue_arn}:database/{glue_database.ref}",
+                    f"{glue_arn}:table/{glue_database.ref}/*",
+                ],
+            )
+        )
+
+    def grant_bedrock_invoke(self, role: iam.Role) -> None:
+        bedrock_arn = f"arn:{Aws.PARTITION}:bedrock:{Aws.REGION}"
+        for profile_id in GLOBAL_INFERENCE_PROFILE_IDS:
+            profile_arn = (
+                f"{bedrock_arn}:{Aws.ACCOUNT_ID}:inference-profile/{profile_id}"
+            )
+            model_id = profile_id.removeprefix("global.")
+            role.add_to_policy(
+                iam.PolicyStatement(
+                    actions=["bedrock:InvokeModel"], resources=[profile_arn]
+                )
+            )
+            role.add_to_policy(
+                iam.PolicyStatement(
+                    actions=["bedrock:InvokeModel"],
+                    resources=[
+                        f"{bedrock_arn}::foundation-model/{model_id}",
+                        f"arn:{Aws.PARTITION}:bedrock:::foundation-model/{model_id}",
+                    ],
+                    conditions={
+                        "StringEquals": {"bedrock:InferenceProfileArn": profile_arn}
+                    },
+                )
+            )
+        role.add_to_policy(
+            iam.PolicyStatement(
+                actions=["bedrock:InvokeModel"],
+                resources=[f"{bedrock_arn}::foundation-model/{EMBEDDING_MODEL_ID}"],
+            )
+        )
+
+    def create_log_group(self, construct_id: str, kms_key: kms.Key) -> logs.LogGroup:
+        return logs.LogGroup(
+            self,
+            construct_id,
+            encryption_key=kms_key,
+            retention=logs.RetentionDays.ONE_MONTH,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
+    def create_streamlit_app(
+        self,
+        lambda_function: lambda_.Function,
+        logging_context: dict,
+        kms_key: kms.Key,
+        access_log_bucket: s3.Bucket,
+    ) -> ecs_patterns.ApplicationLoadBalancedFargateService:
         # Create a VPC
         vpc = ec2.Vpc(
-            self, "DemoVPC", max_azs=2, vpc_name=f"{Aws.STACK_NAME}-vpc"
-        )
-        NagSuppressions.add_resource_suppressions(
-            vpc,
-            suppressions=[
-                {"id": "AwsSolutions-VPC7", "reason": "VPC used for hosting demo app"}
+            self,
+            "DemoVPC",
+            max_azs=2,
+            vpc_name=f"{Aws.STACK_NAME}-vpc",
+            subnet_configuration=[
+                ec2.SubnetConfiguration(
+                    name="Public",
+                    subnet_type=ec2.SubnetType.PUBLIC,
+                    map_public_ip_on_launch=False,
+                ),
+                ec2.SubnetConfiguration(
+                    name="Private", subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS
+                ),
             ],
+        )
+        vpc.add_flow_log(
+            "FlowLog",
+            destination=ec2.FlowLogDestination.to_cloud_watch_logs(
+                self.create_log_group("FlowLogGroup", kms_key)
+            ),
         )
 
         # Create ECS cluster
@@ -458,10 +528,16 @@ class CodeStack(Stack):
                     "LAMBDA_FUNCTION_ARN": lambda_function.function_arn,
                     "LOG_LEVEL": logging_context["streamlit_log_level"],
                 },
+                log_driver=ecs.LogDrivers.aws_logs(
+                    stream_prefix="streamlit",
+                    log_group=self.create_log_group("StreamlitLogGroup", kms_key),
+                ),
             ),
             service_name=f"{Aws.STACK_NAME}-chat-service",
             memory_limit_mib=4096,
-            public_load_balancer=True,
+            public_load_balancer=False,
+            open_listener=False,
+            enable_execute_command=True,
             listener_port=8080,
             min_healthy_percent=100,
             platform_version=ecs.FargatePlatformVersion.LATEST,
@@ -470,22 +546,8 @@ class CodeStack(Stack):
                 cpu_architecture=ecs.CpuArchitecture.ARM64,
             ),
         )
-        NagSuppressions.add_resource_suppressions(
-            fargate_service,
-            suppressions=[
-                {"id": "AwsSolutions-ELB2", "reason": "LB used for hosting demo app"}
-            ],
-            apply_to_children=True,
-        )
-        NagSuppressions.add_resource_suppressions(
-            fargate_service,
-            suppressions=[
-                {
-                    "id": "AwsSolutions-EC23",
-                    "reason": "Enabling Chat Assistant access in HTTP port",
-                }
-            ],
-            apply_to_children=True,
+        self.enable_load_balancer_logs(
+            fargate_service.load_balancer, access_log_bucket
         )
         NagSuppressions.add_resource_suppressions(
             fargate_service,
@@ -510,11 +572,140 @@ class CodeStack(Stack):
             scale_out_cooldown=Duration.seconds(60),
         )
 
-        # Override auto-generated URL output to include port 8080
-        CfnOutput(
-            self,
-            "ApplicationURL",
-            value=f"http://{fargate_service.load_balancer.load_balancer_dns_name}:8080",
-        )
+        CfnOutput(self, "ClusterName", value=cluster.cluster_name)
+        CfnOutput(self, "ServiceName", value=fargate_service.service.service_name)
 
         return fargate_service
+
+    def enable_load_balancer_logs(
+        self,
+        load_balancer: elbv2.ApplicationLoadBalancer,
+        access_log_bucket: s3.Bucket,
+    ) -> None:
+        # ApplicationLoadBalancer.log_access_logs() needs a Region at synthesis
+        # time, which an environment-agnostic stack does not have.
+        prefix = "load-balancer"
+        access_log_bucket.add_to_resource_policy(
+            iam.PolicyStatement(
+                principals=[
+                    iam.ServicePrincipal("logdelivery.elasticloadbalancing.amazonaws.com")
+                ],
+                actions=["s3:PutObject"],
+                resources=[
+                    access_log_bucket.arn_for_objects(
+                        f"{prefix}/AWSLogs/{Aws.ACCOUNT_ID}/*"
+                    )
+                ],
+                conditions={"StringEquals": {"aws:SourceAccount": Aws.ACCOUNT_ID}},
+            )
+        )
+        load_balancer.set_attribute("access_logs.s3.enabled", "true")
+        load_balancer.set_attribute(
+            "access_logs.s3.bucket", access_log_bucket.bucket_name
+        )
+        load_balancer.set_attribute("access_logs.s3.prefix", prefix)
+        load_balancer.set_attribute(
+            "routing.http.drop_invalid_header_fields.enabled", "true"
+        )
+        load_balancer.node.add_dependency(access_log_bucket.policy)
+
+    def suppress_reviewed_iam_findings(self) -> None:
+        cdk_grants = {
+            "id": "AwsSolutions-IAM5",
+            "reason": "Action wildcards generated by CDK grants, limited to this stack's bucket and key",
+            "applies_to": [
+                {"regex": r"/^Action::(s3|kms):[A-Za-z]+\*$/"},
+                {
+                    "regex": r"/^Resource::<SagemakerPricingBucket[A-Z0-9]+\.Arn>\/.*\*$/"
+                },
+            ],
+        }
+        lambda_logging = {
+            "id": "AwsSolutions-IAM4",
+            "reason": "Grants only the CloudWatch Logs access that a Lambda function needs",
+            "applies_to": [
+                "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+            ],
+        }
+
+        def iam5(reason: str, *resources: str) -> dict:
+            return {
+                "id": "AwsSolutions-IAM5",
+                "reason": reason,
+                "applies_to": [f"Resource::{resource}" for resource in resources],
+            }
+
+        account_scope = "<AWS::Region>:<AWS::AccountId>"
+        suppressions = {
+            "GlueRole": [
+                cdk_grants,
+                iam5(
+                    "The crawler creates its log group at run time under /aws-glue/",
+                    f"arn:<AWS::Partition>:logs:{account_scope}:log-group:/aws-glue/*",
+                ),
+                {
+                    "id": "AwsSolutions-IAM4",
+                    "reason": "AWS Glue service role policy for crawlers",
+                    "applies_to": [
+                        "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSGlueServiceRole"
+                    ],
+                },
+            ],
+            "LambdaRole": [
+                cdk_grants,
+                lambda_logging,
+                iam5(
+                    "Read-only access to the tables that the crawler creates in this stack's database",
+                    f"arn:<AWS::Partition>:glue:{account_scope}:table/<SagemakerPricingDatabase>/*",
+                ),
+            ],
+            "AppService/TaskDef/TaskRole": [
+                iam5(
+                    "The ssmmessages actions used by ECS Exec have no resource-level permissions",
+                    "*",
+                ),
+                {
+                    "id": "AwsSolutions-IAM5",
+                    "reason": "Versions and aliases of this stack's function only",
+                    "applies_to": [
+                        {"regex": r"/^Resource::<LambdaFunction[A-Z0-9]+\.Arn>:\*$/"}
+                    ],
+                },
+            ],
+            "AppService/TaskDef/ExecutionRole": [
+                iam5(
+                    "ecr:GetAuthorizationToken has no resource-level permissions", "*"
+                )
+            ],
+        }
+        for construct_path, rules in suppressions.items():
+            NagSuppressions.add_resource_suppressions_by_path(
+                self,
+                f"/{self.stack_name}/{construct_path}",
+                rules,
+                apply_to_children=True,
+            )
+
+        for construct in self.node.children:
+            if construct.node.id.startswith("Custom::CDKBucketDeployment"):
+                NagSuppressions.add_resource_suppressions(
+                    construct,
+                    [
+                        cdk_grants,
+                        lambda_logging,
+                        {
+                            "id": "AwsSolutions-IAM5",
+                            "reason": "Read access to the CDK bootstrap assets bucket",
+                            "applies_to": [
+                                {
+                                    "regex": r"/^Resource::arn:<AWS::Partition>:s3:::cdk-hnb659fds-assets-.+\/\*$/"
+                                }
+                            ],
+                        },
+                        {
+                            "id": "AwsSolutions-L1",
+                            "reason": "Runtime is managed by the CDK BucketDeployment construct",
+                        },
+                    ],
+                    apply_to_children=True,
+                )

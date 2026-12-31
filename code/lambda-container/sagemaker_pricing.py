@@ -32,7 +32,7 @@ def create_sql_engine():
     """
     Connect to Amazon Athena
     """
-    s3_staging_dir = Connections.s3_pricing_bucket_name
+    s3_staging_dir = f"{Connections.s3_pricing_bucket_name}/athena-results/"
     region = Connections.region_name
     database = Connections.sagemaker_pricing_database
     conn_url = f"awsathena+rest://athena.{region}.amazonaws.com/{database}?s3_staging_dir=s3://{s3_staging_dir}"

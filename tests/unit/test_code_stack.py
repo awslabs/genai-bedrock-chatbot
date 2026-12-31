@@ -27,17 +27,32 @@ def test_s3_bucket_created():
                     "",
                     [Match.any_value(), "-sagemaker-pricing-", Match.any_value()],
                 ]
-            }
+            },
+            "LoggingConfiguration": {
+                "DestinationBucketName": Match.any_value(),
+                "LogFilePrefix": "s3/",
+            },
         },
     )
     template.has_resource_properties(
         "AWS::S3::Bucket",
         {
-            "BucketName": {
-                "Fn::Join": [
-                    "",
-                    [Match.any_value(), "-kendra-data-source-", Match.any_value()],
+            "LoggingConfiguration": Match.absent(),
+            "BucketEncryption": {
+                "ServerSideEncryptionConfiguration": [
+                    {"ServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}
                 ]
+            },
+        },
+    )
+    template.all_resources_properties(
+        "AWS::S3::Bucket",
+        {
+            "PublicAccessBlockConfiguration": {
+                "BlockPublicAcls": True,
+                "BlockPublicPolicy": True,
+                "IgnorePublicAcls": True,
+                "RestrictPublicBuckets": True,
             }
         },
     )
@@ -53,20 +68,43 @@ def test_kms_created():
     )
 
 
-def test_kendra_index_created():
+def test_knowledge_base_created():
     template = assertions.Template.from_stack(STACK)
 
     template.resource_count_is("AWS::KMS::Key", 1)
-    template.resource_count_is("AWS::Kendra::DataSource", 1)
+    template.resource_count_is("AWS::Bedrock::DataSource", 1)
     template.has_resource_properties(
-        "AWS::Kendra::Index", Match.object_like({"Edition": "DEVELOPER_EDITION"})
+        "AWS::Bedrock::KnowledgeBase",
+        Match.object_like(
+            {
+                "KnowledgeBaseConfiguration": {
+                    "Type": "MANAGED",
+                    "ManagedKnowledgeBaseConfiguration": {
+                        "EmbeddingModelType": "MANAGED",
+                        "ServerSideEncryptionConfiguration": {
+                            "KmsKeyArn": Match.any_value()
+                        },
+                    },
+                }
+            }
+        ),
     )
     template.has_resource_properties(
-        "AWS::Kendra::DataSource",
+        "AWS::Bedrock::DataSource",
         Match.object_like(
             {
                 "DataSourceConfiguration": {
-                    "S3Configuration": {"BucketName": Match.any_value()}
+                    "Type": "MANAGED_KNOWLEDGE_BASE_CONNECTOR",
+                    "ManagedKnowledgeBaseConnectorConfiguration": {
+                        "ConnectorParameters": {
+                            "type": "WEB",
+                            "connectionConfiguration": {
+                                "siteMapUrls": [
+                                    "https://docs.aws.amazon.com/sagemaker/latest/dg/sitemap.xml"
+                                ]
+                            },
+                        }
+                    },
                 }
             }
         ),
@@ -137,3 +175,52 @@ def test_streamlit_app_created():
         "AWS::ElasticLoadBalancingV2::Listener",
         Match.object_like({"Port": 8080, "Protocol": "HTTP"}),
     )
+
+
+def test_load_balancer_not_reachable_from_internet():
+    template = assertions.Template.from_stack(STACK)
+
+    template.all_resources_properties(
+        "AWS::ElasticLoadBalancingV2::LoadBalancer", {"Scheme": "internal"}
+    )
+    open_ingress = Match.object_like({"CidrIp": "0.0.0.0/0"})
+    template.resource_properties_count_is(
+        "AWS::EC2::SecurityGroup",
+        {"SecurityGroupIngress": Match.array_with([open_ingress])},
+        0,
+    )
+    template.resource_properties_count_is(
+        "AWS::EC2::SecurityGroupIngress", open_ingress, 0
+    )
+
+
+def test_no_role_uses_full_access_managed_policy():
+    roles = assertions.Template.from_stack(STACK).find_resources("AWS::IAM::Role")
+
+    assert "FullAccess" not in str(roles)
+
+
+def test_lambda_cannot_modify_glue_catalog():
+    policies = assertions.Template.from_stack(STACK).find_resources("AWS::IAM::Policy")
+    glue_actions = {
+        action
+        for policy in policies.values()
+        for statement in policy["Properties"]["PolicyDocument"]["Statement"]
+        for action in (
+            [statement["Action"]]
+            if isinstance(statement["Action"], str)
+            else statement["Action"]
+        )
+        if action.startswith("glue:")
+    }
+
+    assert glue_actions
+    assert all(action.startswith("glue:Get") for action in glue_actions)
+
+
+def test_kms_key_policy_has_no_wildcard_principal():
+    keys = assertions.Template.from_stack(STACK).find_resources("AWS::KMS::Key")
+    (key,) = keys.values()
+
+    for statement in key["Properties"]["KeyPolicy"]["Statement"]:
+        assert statement["Principal"] not in ("*", {"AWS": "*"})

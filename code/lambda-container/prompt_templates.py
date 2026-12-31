@@ -26,6 +26,12 @@ RAG_TEMPLATE = """
     {context}
     </context>
 
+    Here is the question:
+
+    <question>
+    {question}
+    </question>
+
 """
 
 # prompts for pricing details retrieval
@@ -62,6 +68,6 @@ RESPONSE_TEMPLATE_STR = """If the <SQL Response> below contains data, then given
 
     Do not make any mention of queries or databases in your response, instead you can say 'according to the latest information' .\n\n
     Please make sure to mention any additional details from the context supporting your response.
-    If the final answer contains <dollar_sign>$</dollar_sign>, ADD '\' ahead of each <dollar_sign>$</dollar_sign>.
+    If the final answer contains <dollar_sign>$</dollar_sign>, ADD '\\' ahead of each <dollar_sign>$</dollar_sign>.
 
     Response: """
