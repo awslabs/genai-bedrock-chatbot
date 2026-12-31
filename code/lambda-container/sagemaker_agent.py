@@ -10,7 +10,7 @@ from langchain_core.tools import tool
 
 @tool
 def sagemaker_developer_guide(query: str) -> str:
-    """Useful for when you need to query the Amazon Kendra index for more information on SageMaker documentation. Input should be a question formatted as a string."""
+    """Useful for when you need to search the SageMaker documentation. Input should be a question formatted as a string."""
     output = doc_retrieval(query)
     return str(output)
 
